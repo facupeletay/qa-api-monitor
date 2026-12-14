@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,13 @@ from monitor.models import (
 )
 
 RETENTION_DAYS = 30
+
+HISTORY_FETCH_TIMEOUT_S = 20.0
+HISTORY_FETCH_MAX_ATTEMPTS = 3
+HISTORY_FETCH_BACKOFF_BASE_S = 1.0
+
+# Indirección para poder anular las esperas en los tests.
+_sleep = time.sleep
 
 
 class HistoryError(RuntimeError):
@@ -170,41 +178,85 @@ def merge_history(
     )
 
 
+def _download_history_text(url: str) -> str | None:
+    """Descarga el historial publicado con reintentos y backoff exponencial.
+
+    Reintenta (hasta HISTORY_FETCH_MAX_ATTEMPTS intentos, esperando 1s, 2s, ...) ante
+    timeout/error de red, respuestas 5xx o un 200 cuyo cuerpo no es JSON (por ejemplo,
+    vacío mientras GitHub Pages está publicando). Un 404 devuelve None sin reintentar.
+    Cualquier otro status inesperado lanza HistoryError de inmediato.
+    """
+    last_error: HistoryError | None = None
+
+    for attempt in range(1, HISTORY_FETCH_MAX_ATTEMPTS + 1):
+        if attempt > 1:
+            _sleep(HISTORY_FETCH_BACKOFF_BASE_S * 2 ** (attempt - 2))
+
+        try:
+            response = httpx.get(
+                url,
+                headers={"Cache-Control": "no-cache"},
+                timeout=HISTORY_FETCH_TIMEOUT_S,
+                follow_redirects=True,
+            )
+        except httpx.HTTPError as exc:
+            last_error = HistoryError(
+                f"No se pudo descargar el historial anterior desde {url} "
+                f"({type(exc).__name__}: {exc})"
+            )
+            last_error.__cause__ = exc
+            continue
+
+        if response.status_code == 404:
+            return None
+
+        if response.status_code >= 500:
+            last_error = HistoryError(
+                f"Respuesta inesperada al descargar historial desde {url}: "
+                f"HTTP {response.status_code}"
+            )
+            continue
+
+        if response.status_code != 200:
+            raise HistoryError(
+                f"Respuesta inesperada al descargar historial desde {url}: "
+                f"HTTP {response.status_code}"
+            )
+
+        raw_text = response.text
+        try:
+            json.loads(raw_text)
+        except ValueError as exc:
+            last_error = HistoryError(
+                f"El historial anterior en '{url}' no contiene JSON válido: {exc}"
+            )
+            last_error.__cause__ = exc
+            continue
+
+        return raw_text
+
+    assert last_error is not None
+    raise last_error
+
+
 def load_previous_history(source: str | None) -> HistoryReport | None:
     """Obtiene el historial anterior desde una URL HTTP/HTTPS o un archivo local.
 
     - Si `source` es una URL y devuelve 404: retorna None (primera corrida).
-    - Si `source` falla por timeout, error de red, 5xx o JSON corrupto/inválido:
-      lanza HistoryError para evitar pisar el historial con uno vacío.
+    - Si `source` es una URL y falla por timeout, error de red, 5xx o un cuerpo que no es
+      JSON, reintenta con backoff; si fallan todos los intentos lanza HistoryError para
+      evitar pisar el historial con uno vacío.
+    - Si el JSON es válido pero tiene un formato inválido: lanza HistoryError.
     """
     if not source:
         return None
 
     trimmed = source.strip()
     if trimmed.startswith(("http://", "https://")):
-        try:
-            response = httpx.get(
-                trimmed,
-                headers={"Cache-Control": "no-cache"},
-                timeout=10.0,
-                follow_redirects=True,
-            )
-        except httpx.HTTPError as exc:
-            raise HistoryError(
-                f"No se pudo descargar el historial anterior desde {trimmed} "
-                f"({type(exc).__name__}: {exc})"
-            ) from exc
-
-        if response.status_code == 404:
+        downloaded = _download_history_text(trimmed)
+        if downloaded is None:
             return None
-
-        if response.status_code != 200:
-            raise HistoryError(
-                f"Respuesta inesperada al descargar historial desde {trimmed}: "
-                f"HTTP {response.status_code}"
-            )
-
-        raw_text = response.text
+        raw_text = downloaded
     else:
         path = Path(trimmed)
         if not path.is_file():

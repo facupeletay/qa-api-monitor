@@ -27,6 +27,22 @@ from monitor.models import (
     StatusCategory,
 )
 
+HISTORY_URL = "https://facupeletay.github.io/qa-api-monitor/history.json"
+
+
+@pytest.fixture(autouse=True)
+def sleep_calls(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Evita las esperas reales del backoff y registra cuánto se habría esperado."""
+    calls: list[float] = []
+    monkeypatch.setattr("monitor.history._sleep", calls.append)
+    return calls
+
+
+def _valid_history_payload() -> dict:
+    now = datetime(2026, 10, 17, 18, 0, 0, tzinfo=UTC)
+    ts = now.isoformat().replace("+00:00", "Z")
+    return merge_history(None, _make_run_report([_make_check(timestamp=ts)]), now=now).model_dump()
+
 
 def _make_check(
     *,
@@ -209,6 +225,91 @@ def test_fetch_previous_history_remote_200_404_5xx_timeout_and_corrupt_json() ->
     respx.get(url).mock(return_value=httpx.Response(200, json={"runs": "invalid"}))
     with pytest.raises(HistoryError, match="inválido"):
         load_previous_history(url)
+
+
+@respx.mock
+def test_fetch_previous_history_retries_after_timeout_then_succeeds(
+    sleep_calls: list[float],
+) -> None:
+    """Un timeout seguido de un 200 válido -> se reintenta y devuelve el historial."""
+    route = respx.get(HISTORY_URL).mock(
+        side_effect=[
+            httpx.ReadTimeout("Timed out"),
+            httpx.Response(200, json=_valid_history_payload()),
+        ]
+    )
+
+    loaded = load_previous_history(HISTORY_URL)
+
+    assert loaded is not None
+    assert len(loaded.runs) == 1
+    assert route.call_count == 2
+    assert sleep_calls == [1.0]
+
+
+@respx.mock
+def test_fetch_previous_history_three_5xx_raises_after_all_attempts(
+    sleep_calls: list[float],
+) -> None:
+    """Tres 5xx seguidos -> agota los intentos con backoff exponencial y lanza HistoryError."""
+    route = respx.get(HISTORY_URL).mock(
+        side_effect=[
+            httpx.Response(502, text="Bad Gateway"),
+            httpx.Response(503, text="Service Unavailable"),
+            httpx.Response(504, text="Gateway Timeout"),
+        ]
+    )
+
+    with pytest.raises(HistoryError, match="504"):
+        load_previous_history(HISTORY_URL)
+
+    assert route.call_count == 3
+    assert sleep_calls == [1.0, 2.0]
+
+
+@respx.mock
+def test_fetch_previous_history_404_returns_none_without_retry(
+    sleep_calls: list[float],
+) -> None:
+    """Un 404 es la primera corrida: devuelve None sin reintentar."""
+    route = respx.get(HISTORY_URL).mock(return_value=httpx.Response(404, text="Not Found"))
+
+    assert load_previous_history(HISTORY_URL) is None
+    assert route.call_count == 1
+    assert sleep_calls == []
+
+
+@respx.mock
+def test_fetch_previous_history_retries_when_200_body_is_empty(
+    sleep_calls: list[float],
+) -> None:
+    """Pages a veces responde 200 con cuerpo vacío mientras publica -> se reintenta."""
+    route = respx.get(HISTORY_URL).mock(
+        side_effect=[
+            httpx.Response(200, text=""),
+            httpx.Response(200, json=_valid_history_payload()),
+        ]
+    )
+
+    loaded = load_previous_history(HISTORY_URL)
+
+    assert loaded is not None
+    assert route.call_count == 2
+    assert sleep_calls == [1.0]
+
+
+@respx.mock
+def test_fetch_previous_history_unexpected_4xx_raises_without_retry(
+    sleep_calls: list[float],
+) -> None:
+    """Un 4xx distinto de 404 no es transitorio: lanza HistoryError sin reintentar."""
+    route = respx.get(HISTORY_URL).mock(return_value=httpx.Response(403, text="Forbidden"))
+
+    with pytest.raises(HistoryError, match="403"):
+        load_previous_history(HISTORY_URL)
+
+    assert route.call_count == 1
+    assert sleep_calls == []
 
 
 @respx.mock
