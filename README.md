@@ -27,7 +27,7 @@ flowchart LR
 ```
 
 1. **`python -m monitor`** consulta cada API configurada en `config/monitors.yaml`, valida status HTTP, contrato JSON (`contract`), contenido HTML esperado (`expected_text`) y SLA de latencia, genera `results/run.json` y opcionalmente escribe una tabla resumen en Markdown (`--summary-md`).
-2. **`python -m monitor.history`** descarga el `history.json` publicado actualmente en GitHub Pages con cache-busting y `Cache-Control: no-cache` (o arranca vacío si devuelve `404` en la primera corrida; si hay error `5xx`, timeout o JSON corrupto, aborta para proteger el historial), agrega la corrida nueva, descarta registros de más de 30 días y calcula métricas de las últimas **24 horas** y **7 días** (uptime %, p50, p95, SLA `max_latency_ms` y conteo por categoría).
+2. **`python -m monitor.history`** descarga el `history.json` publicado actualmente en GitHub Pages con cache-busting y `Cache-Control: no-cache` (o arranca vacío si devuelve `404` en la primera corrida; si hay timeout, error `5xx` o un cuerpo que no es JSON, reintenta hasta 3 veces y, si sigue fallando, aborta para proteger el historial), agrega la corrida nueva, descarta registros de más de 30 días y calcula métricas de las últimas **24 horas** y **7 días** (uptime %, p50, p95, SLA `max_latency_ms` y conteo por categoría).
 3. **`dashboard/` (React + Vite + TypeScript + Tailwind + Recharts)** compila el sitio estático con `base: "/qa-api-monitor/"` (incluyendo búsqueda en tiempo real por nombre o URL, agrupación por rubro funcional y filtro rápido por estado), copia el `history.json` actualizado dentro de `dashboard/dist/history.json` y **GitHub Pages** publica ese directorio.
 4. **`python -m monitor.alerts`** evalúa las corridas consecutivas del `history.json` actualizado, gestiona automáticamente incidentes en **GitHub Issues** (abre, comenta cambios de categoría o cierra al recuperarse) y envía notificaciones opcionales en tiempo real a **Webhook (Discord / Slack / JSON)** y **Telegram**.
 
@@ -82,6 +82,14 @@ Actualizar el historial (usando un archivo previo local o la URL de GitHub Pages
 ```powershell
 python -m monitor.history --previous https://facupeletay.github.io/qa-api-monitor/history.json --run results/run.json --output site/history.json
 ```
+
+Si el `history.json` publicado se pierde o queda corrupto, se puede reconstruir desde los `run.json` de corridas anteriores (los artifacts `monitor-run-result`, que GitHub guarda 14 días):
+
+```powershell
+python -m monitor.history --rebuild-from previous-runs --run results/run.json --output site/history.json
+```
+
+En GitHub Actions, la misma reconstrucción se hace corriendo a mano el workflow **Monitor de APIs y Publicación en GitHub Pages** (*Run workflow*) con la opción `rebuild_history` activada: descarga esos artifacts, reconstruye el historial y lo publica en Pages.
 
 ## APIs monitoreadas y contratos (`monitor/contracts/`)
 
