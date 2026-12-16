@@ -15,8 +15,10 @@ from monitor.history import (
     HistoryReport,
     HistoryRun,
     load_previous_history,
+    load_run_reports_from_dir,
     main,
     merge_history,
+    rebuild_history,
 )
 from monitor.models import (
     ALL_STATUS_CATEGORIES,
@@ -434,3 +436,129 @@ def test_history_cli_fails_with_exit_code_1_when_previous_is_corrupt(tmp_path: P
     )
     assert exit_code == 1
     assert not output_file.exists()
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _write_run(path: Path, report: RunReport) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.model_dump()), encoding="utf-8")
+    return path
+
+
+def test_rebuild_history_orders_dedupes_skips_empty_and_prunes_old_runs() -> None:
+    """Reconstrucción: orden cronológico, sin duplicados ni corridas vacías, descarta > 30 días."""
+    now = datetime(2026, 12, 16, 0, 0, 0, tzinfo=UTC)
+    ts_old = _iso(now - timedelta(days=40))
+    ts_a = _iso(now - timedelta(days=10))
+    ts_b = _iso(now - timedelta(days=2))
+    ts_c = _iso(now - timedelta(hours=1))
+
+    run_b = _make_run_report([_make_check(timestamp=ts_b, latency_ms=200.0)])
+    reports = [
+        _make_run_report([_make_check(timestamp=ts_c, latency_ms=300.0)]),
+        run_b,
+        _make_run_report([_make_check(timestamp=ts_a, latency_ms=100.0)]),
+        _make_run_report([_make_check(timestamp=ts_old, latency_ms=50.0)]),
+        run_b,  # duplicada (mismo artifact descargado dos veces)
+        _make_run_report([]),  # corrida sin resultados
+    ]
+
+    rebuilt = rebuild_history(reports, now=now)
+
+    assert rebuilt is not None
+    assert [run.timestamp for run in rebuilt.runs] == [ts_a, ts_b, ts_c]
+    assert rebuilt.stats["DolarApi"].last_timestamp == ts_c
+    assert rebuilt.stats["DolarApi"].window_7d.total_checks == 2
+    assert rebuilt.stats["DolarApi"].window_24h.total_checks == 1
+
+
+def test_rebuild_history_without_usable_runs_returns_none() -> None:
+    assert rebuild_history([]) is None
+    assert rebuild_history([_make_run_report([])]) is None
+
+
+def test_load_run_reports_from_dir_reads_nested_files_and_fails_on_missing_dir(
+    tmp_path: Path,
+) -> None:
+    """Lee los run.json de subcarpetas (un artifact por carpeta) y valida el directorio."""
+    now = datetime(2026, 12, 16, 0, 0, 0, tzinfo=UTC)
+    _write_run(
+        tmp_path / "111" / "run.json",
+        _make_run_report([_make_check(timestamp=_iso(now - timedelta(hours=6)))]),
+    )
+    _write_run(
+        tmp_path / "222" / "run.json",
+        _make_run_report([_make_check(timestamp=_iso(now))]),
+    )
+    (tmp_path / "222" / "otro.txt").write_text("ignorado", encoding="utf-8")
+
+    reports = load_run_reports_from_dir(tmp_path)
+    assert len(reports) == 2
+
+    with pytest.raises(HistoryError, match="directorio"):
+        load_run_reports_from_dir(tmp_path / "no-existe")
+
+
+def test_history_cli_rebuild_from_previous_runs(tmp_path: Path) -> None:
+    """CLI con --rebuild-from: arma el historial con las corridas anteriores más la actual."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    ts_1 = _iso(now - timedelta(days=3))
+    ts_2 = _iso(now - timedelta(hours=6))
+    ts_curr = _iso(now)
+
+    previous_dir = tmp_path / "previous-runs"
+    _write_run(previous_dir / "1" / "run.json", _make_run_report([_make_check(timestamp=ts_1)]))
+    _write_run(previous_dir / "2" / "run.json", _make_run_report([_make_check(timestamp=ts_2)]))
+    curr_run = _make_run_report([_make_check(timestamp=ts_curr)])
+    # La corrida actual también puede venir entre los artifacts: no se tiene que duplicar.
+    _write_run(previous_dir / "3" / "run.json", curr_run)
+    run_file = _write_run(tmp_path / "results" / "run.json", curr_run)
+    output_file = tmp_path / "site" / "history.json"
+
+    exit_code = main(
+        [
+            "--rebuild-from",
+            str(previous_dir),
+            "--run",
+            str(run_file),
+            "--output",
+            str(output_file),
+            "--config",
+            str(tmp_path / "no-config.yaml"),
+        ]
+    )
+
+    assert exit_code == 0
+    saved = json.loads(output_file.read_text(encoding="utf-8"))
+    assert [run["timestamp"] for run in saved["runs"]] == [ts_1, ts_2, ts_curr]
+
+
+def test_history_cli_rebuild_from_missing_dir_returns_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = datetime.now(UTC).replace(microsecond=0)
+    run_file = _write_run(
+        tmp_path / "run.json", _make_run_report([_make_check(timestamp=_iso(now))])
+    )
+
+    exit_code = main(
+        [
+            "--rebuild-from",
+            str(tmp_path / "no-existe"),
+            "--run",
+            str(run_file),
+            "--output",
+            str(tmp_path / "history.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert "directorio" in capsys.readouterr().err
+
+
+def test_history_cli_previous_and_rebuild_from_are_mutually_exclusive(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        main(["--previous", "x.json", "--rebuild-from", str(tmp_path)])

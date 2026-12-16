@@ -290,6 +290,38 @@ def load_run_report(path: str | Path) -> RunReport:
         raise HistoryError(f"Archivo de corrida inválido ({run_path}): {exc}") from exc
 
 
+def load_run_reports_from_dir(directory: str | Path) -> list[RunReport]:
+    """Carga todos los run.json que haya en `directory` (incluye subcarpetas)."""
+    root = Path(directory)
+    if not root.is_dir():
+        raise HistoryError(f"No se encontró el directorio de corridas para reconstruir: {root}")
+    return [load_run_report(path) for path in sorted(root.rglob("run.json"))]
+
+
+def rebuild_history(
+    run_reports: Sequence[RunReport],
+    now: datetime | None = None,
+    monitors: Sequence[MonitorConfig] | None = None,
+) -> HistoryReport | None:
+    """Reconstruye el historial a partir de corridas sueltas (ej. artifacts monitor-run-result).
+
+    Ignora corridas sin resultados y corridas repetidas (mismo timestamp), las ordena
+    cronológicamente y las combina con `merge_history`, que descarta las de más de 30 días.
+    Devuelve None si no hay ninguna corrida utilizable.
+    """
+    unique_runs: dict[str, RunReport] = {}
+    for report in run_reports:
+        if report.results:
+            unique_runs.setdefault(report.results[0].timestamp, report)
+
+    ordered = sorted(unique_runs.values(), key=lambda r: _parse_iso_utc(r.results[0].timestamp))
+
+    history: HistoryReport | None = None
+    for report in ordered:
+        history = merge_history(history, report, now=now, monitors=monitors)
+    return history
+
+
 def save_history(report: HistoryReport, output_path: str | Path) -> Path:
     """Guarda history.json creando el directorio destino si no existe."""
     target = Path(output_path)
@@ -306,10 +338,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="monitor.history",
         description="Combina el historial previo con la última corrida y genera history.json.",
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--previous",
         default=None,
         help="Ruta local o URL del history.json anterior (ej. GitHub Pages).",
+    )
+    source.add_argument(
+        "--rebuild-from",
+        default=None,
+        help=(
+            "Directorio con run.json de corridas anteriores (ej. artifacts monitor-run-result) "
+            "para reconstruir el historial en lugar de usar --previous."
+        ),
     )
     parser.add_argument(
         "--run",
@@ -334,12 +375,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        previous = load_previous_history(args.previous)
         current_run = load_run_report(args.run)
         monitors: list[MonitorConfig] | None = None
         if Path(args.config).is_file():
             monitors = load_config(args.config)
-        merged = merge_history(previous, current_run, monitors=monitors)
+        if args.rebuild_from:
+            previous_runs = load_run_reports_from_dir(args.rebuild_from)
+            print(f"Reconstruyendo historial desde {len(previous_runs)} corridas anteriores")
+            rebuilt = rebuild_history([*previous_runs, current_run], monitors=monitors)
+            if rebuilt is None:
+                raise HistoryError("No hay corridas con resultados para reconstruir el historial")
+            merged = rebuilt
+        else:
+            previous = load_previous_history(args.previous)
+            merged = merge_history(previous, current_run, monitors=monitors)
         saved = save_history(merged, args.output)
     except (HistoryError, ConfigError) as exc:
         print(f"Error de historial: {exc}", file=sys.stderr)
